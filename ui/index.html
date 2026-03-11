@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Oxovi SoundExplorer v4</title>
+    <link rel="stylesheet" href="/ui-assets/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="eyebrow">Oxovi</div>
+          <h1>SoundExplorer <span class="brand-version">v4</span></h1>
+          <p class="brand-copy">Research and method workspace for recording, event curation, and analysis.</p>
+        </div>
+        <nav class="nav">
+          <a href="/recorder" data-route="recorder">Recorder</a>
+          <a href="/sound-explorer" data-route="sound-explorer">Sound Explorer</a>
+          <a href="/analyse" data-route="analyse">Analyse</a>
+        </nav>
+        <div class="sidebar-block">
+          <div class="label">Backend</div>
+          <div id="health-pill" class="pill">Checking...</div>
+        </div>
+      </aside>
+      <main class="content">
+        <header class="page-head">
+          <div class="hero-card">
+            <div class="eyebrow" id="page-eyebrow">Local-first</div>
+            <h2 id="page-title">v4</h2>
+            <p id="page-lead" class="hero-copy">A local-first workspace for importing, listening, annotating, and iterating on sound material.</p>
+          </div>
+          <div id="flash" class="flash"></div>
+        </header>
+        <section id="route-recorder" class="route-panel hidden">
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Recorder Control</h3>
+              <label>Source</label>
+              <select id="record-source">
+                <option value="synthetic">Synthetic</option>
+                <option value="live" selected>Live input</option>
+              </select>
+              <label>Device</label>
+              <select id="record-device"></select>
+              <label>Label</label>
+              <input id="record-label" type="text" value="v4-record" />
+              <div class="time-grid">
+                <div>
+                  <label>Duration sec</label>
+                  <input id="record-duration" type="number" step="1" value="10" />
+                </div>
+                <div>
+                  <label>Channels</label>
+                  <input id="record-channels" type="number" step="1" value="1" />
+                </div>
+              </div>
+              <div class="time-grid">
+                <div>
+                  <label>Sample rate</label>
+                  <input id="record-sample-rate" type="number" step="1000" value="48000" />
+                </div>
+                <div>
+                  <label>Synthetic freq Hz</label>
+                  <input id="record-freq-hz" type="number" step="1" value="440" />
+                </div>
+              </div>
+              <div class="button-row dual-actions">
+                <button id="record-start">Start recording</button>
+                <button id="record-stop" class="button-secondary">Stop recording</button>
+              </div>
+            </div>
+            <div class="panel">
+              <h3>Recorder Status</h3>
+              <div id="record-status-summary" class="meta-block"></div>
+              <pre id="recorder-status" class="code-block"></pre>
+              <div class="button-row">
+                <button id="refresh-recorder">Refresh recorder</button>
+              </div>
+            </div>
+          </div>
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Recorded Files</h3>
+              <div id="recordings-list" class="list-block"></div>
+            </div>
+            <div class="panel">
+              <h3>Playback & Waveform</h3>
+              <div id="recording-preview-meta" class="meta-block">Choose a recording from the list to preview it here.</div>
+              <audio id="recording-audio" controls></audio>
+              <canvas id="recording-waveform" class="waveform-canvas" width="900" height="220"></canvas>
+            </div>
+          </div>
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Available Sources</h3>
+              <div id="recorder-sources" class="list-block"></div>
+            </div>
+          </div>
+        </section>
+        <section id="route-sound-explorer" class="route-panel hidden">
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Import Audio</h3>
+              <label>Absolute WAV path</label>
+              <input id="import-path" type="text" placeholder="/absolute/path/to/file.wav" />
+              <label>Origin type</label>
+              <input id="import-origin-type" type="text" value="external_example" />
+              <label>Origin label</label>
+              <input id="import-origin-label" type="text" value="manual import" />
+              <label>Notes</label>
+              <textarea id="import-notes" rows="3"></textarea>
+              <div class="button-row">
+                <button id="import-submit">Import audio</button>
+              </div>
+            </div>
+            <div class="panel">
+              <h3>Create Class</h3>
+              <label>Class id</label>
+              <input id="class-id" type="text" placeholder="chair_drag" />
+              <label>Name</label>
+              <input id="class-name" type="text" placeholder="Chair Drag" />
+              <label>Description</label>
+              <textarea id="class-description" rows="3"></textarea>
+              <div class="button-row">
+                <button id="class-submit">Create class</button>
+              </div>
+            </div>
+          </div>
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Source Explorer</h3>
+              <label>Source</label>
+              <select id="source-select"></select>
+              <div id="source-meta" class="meta-block"></div>
+              <audio id="source-audio" controls></audio>
+              <div class="time-grid">
+                <div>
+                  <label>Start sec</label>
+                  <input id="event-start" type="number" step="0.01" value="0.10" />
+                </div>
+                <div>
+                  <label>End sec</label>
+                  <input id="event-end" type="number" step="0.01" value="0.45" />
+                </div>
+              </div>
+              <div class="button-row">
+                <button id="preview-segment">Preview segment</button>
+              </div>
+              <audio id="segment-audio" controls></audio>
+            </div>
+            <div class="panel">
+              <h3>Save Event</h3>
+              <label>Class</label>
+              <select id="event-class"></select>
+              <label>Description</label>
+              <textarea id="event-description" rows="3"></textarea>
+              <label>Tags (comma-separated)</label>
+              <input id="event-tags" type="text" placeholder="furniture, friction" />
+              <label>Notes</label>
+              <textarea id="event-notes" rows="3"></textarea>
+              <label>Status</label>
+              <select id="event-status">
+                <option value="draft">draft</option>
+                <option value="reviewed" selected>reviewed</option>
+                <option value="locked">locked</option>
+              </select>
+              <div class="button-row">
+                <button id="event-submit">Save event</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <h3>Saved Events</h3>
+            <div id="events-list" class="list-block"></div>
+          </div>
+        </section>
+        <section id="route-analyse" class="route-panel hidden">
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Create Analysis Run</h3>
+              <label>Method</label>
+              <input id="analysis-method" type="text" value="pca_review" />
+              <label>Source</label>
+              <select id="analysis-source"></select>
+              <label>Optional event id</label>
+              <input id="analysis-event-id" type="text" placeholder="evt_..." />
+              <label>Parameters (JSON)</label>
+              <textarea id="analysis-parameters" rows="6">{"max_freq_hz": 12000, "fft_step_ms": 5.333}</textarea>
+              <label>Notes</label>
+              <textarea id="analysis-notes" rows="3"></textarea>
+              <div class="button-row">
+                <button id="analysis-submit">Run analysis</button>
+              </div>
+            </div>
+            <div class="panel">
+              <h3>Analysis Runs</h3>
+              <div id="analysis-list" class="list-block"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script src="/ui-assets/app.js"></script>
+  </body>
+  </html>
