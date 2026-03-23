@@ -7,11 +7,18 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
+import time
 import uuid
 import wave
 from datetime import datetime, timezone
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+from scipy import signal
+from scipy.io import wavfile as scipy_wavfile
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -31,23 +38,42 @@ from shared.schemas import (
     ImportAudioInput,
     RecordStartInput,
     RecordingRenameInput,
+    ScheduleCreateInput,
 )
 
-STATE = ROOT / "state"
+UI_DIR = ROOT / "ui"
+CONFIG_DIR = ROOT / "config"
+CONTRACT_VERSIONS_PATH = CONFIG_DIR / "versions.json"
+DATA_ROOT = Path(os.getenv("V4_DATA_ROOT", "/Volumes/DataRmn/sound/v4")).expanduser()
+STATE = DATA_ROOT / "state"
 DB_PATH = STATE / "catalog" / "v4.sqlite3"
 IMPORT_AUDIO_DIR = STATE / "imports" / "audio"
 RECORDINGS_DIR = STATE / "recordings"
 EVENT_CLIP_DIR = STATE / "events" / "clips"
 ANALYSIS_DIR = STATE / "analysis" / "runs"
-UI_DIR = ROOT / "ui"
 RECORDER_SESSION_PATH = STATE / "recordings" / ".recorder_session.json"
+SCHEDULE_FILE = STATE / "recordings" / "schedules.json"
 
 ALLOWED_AUDIO_SUFFIXES = {".wav"}
 EVENT_STATUSES = {"draft", "reviewed", "locked"}
+CONTRACT_VERSION_KEYS = (
+    "feature_schema_version",
+    "extractor_hash",
+    "taxonomy_version",
+    "model_version",
+)
+DEFAULT_CONTRACT_VERSIONS = {
+    "feature_schema_version": "v1",
+    "extractor_hash": "pending",
+    "taxonomy_version": "v1",
+    "model_version": "v0",
+}
 
 app = FastAPI(title="v4-research-tool")
 app.mount("/ui-assets", StaticFiles(directory=str(UI_DIR)), name="ui-assets")
 RECORDER = RecorderService(RECORDINGS_DIR)
+_SCHEDULE_LOCK = threading.Lock()
+_SCHEDULE_THREAD_STARTED = False
 
 
 def _now_iso() -> str:
@@ -56,6 +82,58 @@ def _now_iso() -> str:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:24]}"
+
+
+def _normalize_contract_versions(raw: Any) -> dict[str, str]:
+    versions = dict(DEFAULT_CONTRACT_VERSIONS)
+    if not isinstance(raw, dict):
+        return versions
+    for key in CONTRACT_VERSION_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            versions[key] = text
+    return versions
+
+
+def _load_contract_versions() -> dict[str, str]:
+    if not CONTRACT_VERSIONS_PATH.exists():
+        return dict(DEFAULT_CONTRACT_VERSIONS)
+    try:
+        raw = json.loads(CONTRACT_VERSIONS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return dict(DEFAULT_CONTRACT_VERSIONS)
+    return _normalize_contract_versions(raw)
+
+
+def _ensure_contract_versions_file() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    current = _load_contract_versions()
+    CONTRACT_VERSIONS_PATH.write_text(json.dumps(current, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _validate_analysis_contract_versions(payload: AnalysisRunCreateInput) -> dict[str, str]:
+    active = _load_contract_versions()
+    requested: dict[str, str] = {}
+    mismatch: dict[str, dict[str, str]] = {}
+    for key in CONTRACT_VERSION_KEYS:
+        raw = str(getattr(payload, key, "") or "").strip()
+        value = raw if raw else active[key]
+        requested[key] = value
+        if value != active[key]:
+            mismatch[key] = {"expected": active[key], "got": value}
+    if mismatch:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "incompatible_contract",
+                "message": "analysis run contract versions are incompatible with active versions",
+                "details": mismatch,
+            },
+        )
+    return requested
 
 
 def _connect() -> sqlite3.Connection:
@@ -166,6 +244,138 @@ def _init_db() -> None:
         )
 
 
+def _recording_quality_score(recording: dict[str, Any] | None, source: dict[str, Any] | None) -> tuple[int, int, int, int]:
+    recording = recording or {}
+    source = source or {}
+    source_type = str(recording.get("source_type") or "")
+    source_label = str(recording.get("source_label") or "").strip()
+    filename_stem = Path(str(recording.get("file_path") or source.get("filename") or "")).stem
+    note_label = str(source.get("notes") or "").strip()
+    label_score = 1 if source_label and source_label != filename_stem else 0
+    note_score = 1 if note_label and note_label != filename_stem else 0
+    type_score = 0 if source_type == "auto_registered" else 1
+    device_score = 1 if str(recording.get("device_name") or "").strip() else 0
+    return (label_score, note_score, type_score, device_score)
+
+
+def _pick_canonical_source_id(conn: sqlite3.Connection, source_ids: list[str]) -> str:
+    ranked: list[tuple[tuple[int, int, int, int], str, str]] = []
+    for source_id in source_ids:
+        source = _decode_source_row(conn.execute("SELECT * FROM audio_sources WHERE source_id = ?", (source_id,)).fetchone())
+        recording = _decode_recording_row(conn.execute("SELECT * FROM recordings WHERE source_id = ?", (source_id,)).fetchone())
+        created_at = str((recording or {}).get("started_at") or (source or {}).get("created_at") or "")
+        ranked.append((_recording_quality_score(recording, source), created_at, source_id))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return ranked[0][2]
+
+
+def _dedupe_recording_rows(conn: sqlite3.Connection) -> int:
+    changed = 0
+    duplicate_paths = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT file_path FROM recordings GROUP BY file_path HAVING COUNT(*) > 1 ORDER BY file_path"
+        ).fetchall()
+    ]
+    for file_path in duplicate_paths:
+        rows = conn.execute(
+            "SELECT source_id FROM recordings WHERE file_path = ? ORDER BY started_at DESC, recording_id DESC",
+            (file_path,),
+        ).fetchall()
+        source_ids = [str(row[0]) for row in rows]
+        if len(source_ids) < 2:
+            continue
+        canonical_source_id = _pick_canonical_source_id(conn, source_ids)
+        duplicate_source_ids = [source_id for source_id in source_ids if source_id != canonical_source_id]
+        canonical_recording = _decode_recording_row(
+            conn.execute("SELECT * FROM recordings WHERE source_id = ?", (canonical_source_id,)).fetchone()
+        )
+        canonical_source = _decode_source_row(
+            conn.execute("SELECT * FROM audio_sources WHERE source_id = ?", (canonical_source_id,)).fetchone()
+        )
+        for source_id in duplicate_source_ids:
+            duplicate_recording = _decode_recording_row(
+                conn.execute("SELECT * FROM recordings WHERE source_id = ?", (source_id,)).fetchone()
+            )
+            duplicate_source = _decode_source_row(
+                conn.execute("SELECT * FROM audio_sources WHERE source_id = ?", (source_id,)).fetchone()
+            )
+            if canonical_recording and duplicate_recording:
+                if str(canonical_recording.get("source_type") or "") == "auto_registered" and str(
+                    duplicate_recording.get("source_type") or ""
+                ) != "auto_registered":
+                    conn.execute(
+                        """
+                        UPDATE recordings
+                        SET started_at = ?, ended_at = ?, source_type = ?, source_label = ?, device_name = ?, sample_rate = ?,
+                            channels = ?, duration_sec = ?, notes = ?
+                        WHERE source_id = ?
+                        """,
+                        (
+                            duplicate_recording["started_at"],
+                            duplicate_recording["ended_at"],
+                            duplicate_recording["source_type"],
+                            duplicate_recording["source_label"],
+                            duplicate_recording["device_name"],
+                            duplicate_recording["sample_rate"],
+                            duplicate_recording["channels"],
+                            duplicate_recording["duration_sec"],
+                            duplicate_recording["notes"],
+                            canonical_source_id,
+                        ),
+                    )
+                    canonical_recording = _decode_recording_row(
+                        conn.execute("SELECT * FROM recordings WHERE source_id = ?", (canonical_source_id,)).fetchone()
+                    )
+                elif canonical_recording.get("source_label") == Path(str(canonical_recording.get("file_path") or "")).stem:
+                    better_label = str(duplicate_recording.get("source_label") or "").strip()
+                    if better_label and better_label != Path(str(duplicate_recording.get("file_path") or "")).stem:
+                        conn.execute(
+                            "UPDATE recordings SET source_label = ?, device_name = COALESCE(NULLIF(device_name, ''), ?) WHERE source_id = ?",
+                            (better_label, str(duplicate_recording.get("device_name") or ""), canonical_source_id),
+                        )
+                        canonical_recording = _decode_recording_row(
+                            conn.execute("SELECT * FROM recordings WHERE source_id = ?", (canonical_source_id,)).fetchone()
+                        )
+            if canonical_source and duplicate_source:
+                canonical_note = str(canonical_source.get("notes") or "").strip()
+                duplicate_note = str(duplicate_source.get("notes") or "").strip()
+                canonical_filename = str(canonical_source.get("filename") or "")
+                duplicate_filename = str(duplicate_source.get("filename") or "")
+                if (not canonical_note or canonical_note == Path(canonical_filename).stem) and duplicate_note and duplicate_note != Path(duplicate_filename).stem:
+                    conn.execute(
+                        "UPDATE audio_sources SET notes = ?, filename = ?, created_at = ? WHERE source_id = ?",
+                        (
+                            duplicate_note,
+                            duplicate_filename or canonical_filename,
+                            str((duplicate_source.get("created_at") or canonical_source.get("created_at") or "")),
+                            canonical_source_id,
+                        ),
+                    )
+                    canonical_source = _decode_source_row(
+                        conn.execute("SELECT * FROM audio_sources WHERE source_id = ?", (canonical_source_id,)).fetchone()
+                    )
+            conn.execute("UPDATE events SET source_id = ? WHERE source_id = ?", (canonical_source_id, source_id))
+            conn.execute("UPDATE imports SET source_id = ? WHERE source_id = ?", (canonical_source_id, source_id))
+            conn.execute("UPDATE derived_artifacts SET source_id = ? WHERE source_id = ?", (canonical_source_id, source_id))
+            conn.execute("DELETE FROM recordings WHERE source_id = ?", (source_id,))
+            conn.execute("DELETE FROM audio_sources WHERE source_id = ?", (source_id,))
+            changed += 1
+    return changed
+
+
+def _ensure_db_constraints(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_audio_sources_storage_path ON audio_sources(storage_path)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_recordings_file_path ON recordings(file_path)")
+
+
+def _dedupe_and_harden_catalog() -> int:
+    with _connect() as conn:
+        changed = _dedupe_recording_rows(conn)
+        _ensure_db_constraints(conn)
+    return changed
+
+
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -215,12 +425,138 @@ def _decode_recording_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
 
 
 def _read_wav_info(path: Path) -> tuple[float, int, int]:
-    with wave.open(str(path), "rb") as src:
-        frames = int(src.getnframes())
-        sample_rate = int(src.getframerate())
-        channels = int(src.getnchannels())
+    sample_rate, data = scipy_wavfile.read(str(path))
+    frames = int(data.shape[0]) if getattr(data, "ndim", 1) >= 1 else 0
+    channels = int(data.shape[1]) if getattr(data, "ndim", 1) > 1 else 1
+    sample_rate = int(sample_rate)
     duration_sec = 0.0 if sample_rate <= 0 else frames / float(sample_rate)
     return duration_sec, sample_rate, channels
+
+
+def _read_wav_mono(path: Path) -> tuple[np.ndarray, int]:
+    try:
+        sample_rate, data = scipy_wavfile.read(str(path))
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": f"unsupported WAV format: {exc}"}) from exc
+
+    sample_rate = int(sample_rate)
+    samples = np.asarray(data)
+    if samples.ndim > 1:
+        samples = samples.astype(np.float32, copy=False).mean(axis=1)
+
+    if samples.dtype == np.uint8:
+        out = (samples.astype(np.float32) - 128.0) / 128.0
+    elif samples.dtype == np.int16:
+        out = samples.astype(np.float32) / 32768.0
+    elif samples.dtype == np.int32:
+        out = samples.astype(np.float32) / 2147483648.0
+    elif np.issubdtype(samples.dtype, np.floating):
+        out = samples.astype(np.float32, copy=False)
+        peak = float(np.max(np.abs(out))) if out.size > 0 else 0.0
+        if peak > 1.0:
+            out = out / peak
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "validation_error", "message": f"unsupported WAV dtype: {samples.dtype}"},
+        )
+
+    out = np.clip(out, -1.0, 1.0)
+    return out.astype(np.float32, copy=False), sample_rate
+
+
+def _estimate_noise_profile_from_samples(samples: np.ndarray, sample_rate: int, n_fft: int) -> np.ndarray:
+    if samples.size <= 0:
+        return np.zeros((n_fft // 2) + 1, dtype=np.float32)
+    usable = samples.astype(np.float32, copy=False)
+    if usable.size < n_fft:
+        usable = np.pad(usable, (0, n_fft - usable.size))
+    freqs, times, spec = signal.spectrogram(
+        usable,
+        fs=sample_rate,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=max(0, n_fft // 2),
+        detrend=False,
+        scaling="spectrum",
+        mode="magnitude",
+    )
+    if spec.size == 0:
+        return np.zeros(freqs.shape, dtype=np.float32)
+    return np.median(spec.astype(np.float32, copy=False), axis=1)
+
+
+def _estimate_noise_profile_from_path(path: Path, n_fft: int) -> tuple[np.ndarray, int]:
+    samples, sample_rate = _read_wav_mono(path)
+    profile = _estimate_noise_profile_from_samples(samples, sample_rate, n_fft)
+    return profile, sample_rate
+
+
+def _apply_noise_reduction(samples: np.ndarray, sample_rate: int, noise_profile: np.ndarray, n_fft: int, hop_length: int) -> np.ndarray:
+    if samples.size == 0:
+        return samples.astype(np.float32, copy=False)
+    freqs, times, stft = signal.stft(
+        samples.astype(np.float32, copy=False),
+        fs=sample_rate,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=max(0, n_fft - hop_length),
+        boundary=None,
+        padded=False,
+    )
+    if stft.size == 0:
+        return samples.astype(np.float32, copy=False)
+    mag = np.abs(stft)
+    phase = np.angle(stft)
+    profile = noise_profile.astype(np.float32, copy=False)
+    if profile.shape[0] != mag.shape[0]:
+        if profile.shape[0] < mag.shape[0]:
+            profile = np.pad(profile, (0, mag.shape[0] - profile.shape[0]))
+        else:
+            profile = profile[: mag.shape[0]]
+    cleaned_mag = np.maximum(mag - profile[:, None], 0.0)
+    cleaned = cleaned_mag * np.exp(1j * phase)
+    _, restored = signal.istft(
+        cleaned,
+        fs=sample_rate,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=max(0, n_fft - hop_length),
+        input_onesided=True,
+        boundary=None,
+    )
+    if restored.size == 0:
+        return samples.astype(np.float32, copy=False)
+    restored = restored[: samples.size]
+    if restored.size < samples.size:
+        restored = np.pad(restored, (0, samples.size - restored.size))
+    peak = float(np.max(np.abs(restored))) if restored.size else 0.0
+    if peak > 1e-6:
+        restored = restored / max(1.0, peak / 0.98)
+    return np.clip(restored.astype(np.float32, copy=False), -1.0, 1.0)
+
+
+def _wav_bytes_from_samples(samples: np.ndarray, sample_rate: int) -> io.BytesIO:
+    clipped = np.clip(samples.astype(np.float32, copy=False), -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype(np.int16)
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setnchannels(1)
+        dst.setsampwidth(2)
+        dst.setframerate(sample_rate)
+        dst.writeframes(pcm16.tobytes())
+    out.seek(0)
+    return out
+
+
+def _clip_range(values: np.ndarray, start: float, end: float) -> tuple[float, float]:
+    if values.size == 0:
+        return 0.0, 0.0
+    lo = float(np.min(values))
+    hi = float(np.max(values))
+    start_clipped = max(lo, min(hi, float(start)))
+    end_clipped = max(start_clipped, min(hi, float(end)))
+    return start_clipped, end_clipped
 
 
 def _sha256_file(path: Path) -> str:
@@ -292,34 +628,11 @@ def _clip_wav_segment(path: Path, start_sec: float, end_sec: float) -> io.BytesI
 
 
 def _read_waveform_points(path: Path, max_points: int = 1200) -> dict[str, Any]:
-    with wave.open(str(path), "rb") as src:
-        channels = max(1, int(src.getnchannels()))
-        sample_width = int(src.getsampwidth())
-        sample_rate = max(1, int(src.getframerate()))
-        frame_count = int(src.getnframes())
-        raw = src.readframes(frame_count)
-    if sample_width == 2:
-        import array
-
-        arr = array.array("h")
-        arr.frombytes(raw)
-        samples = list(arr)
-    elif sample_width == 1:
-        samples = [int(b) - 128 for b in raw]
-    else:
-        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": f"unsupported WAV sample width: {sample_width}"})
-    if channels > 1:
-        mono: list[float] = []
-        usable = (len(samples) // channels) * channels
-        for i in range(0, usable, channels):
-            mono.append(sum(samples[i : i + channels]) / float(channels))
-        samples_f = mono
-    else:
-        samples_f = [float(x) for x in samples]
+    samples, sample_rate = _read_wav_mono(path)
+    samples_f = samples.tolist()
     if not samples_f:
         return {"duration_sec": 0.0, "sample_rate": sample_rate, "points": []}
-    denom = 32768.0 if sample_width == 2 else 128.0
-    normalized = [max(-1.0, min(1.0, s / denom)) for s in samples_f]
+    normalized = samples_f
     step = max(1, len(normalized) // max(1, int(max_points)))
     points = []
     for idx in range(0, len(normalized), step):
@@ -330,6 +643,182 @@ def _read_waveform_points(path: Path, max_points: int = 1200) -> dict[str, Any]:
         points.append({"t": round(t, 5), "min": min(chunk), "max": max(chunk)})
     duration_sec = len(normalized) / float(sample_rate)
     return {"duration_sec": duration_sec, "sample_rate": sample_rate, "points": points}
+
+
+def _read_spectrogram_data(
+    path: Path,
+    max_freq_hz: float = 12000.0,
+    fft_step_ms: float = 5.333,
+    max_time_bins: int = 900,
+    max_freq_bins: int = 256,
+    noise_reference_path: Path | None = None,
+) -> dict[str, Any]:
+    samples, sample_rate = _read_wav_mono(path)
+    if samples.size == 0:
+        return {"sample_rate": sample_rate, "times": [], "freqs": [], "z": []}
+    nperseg = max(256, min(4096, int(sample_rate * max(0.008, float(fft_step_ms) / 1000.0 * 8.0))))
+    hop_length = max(1, int(sample_rate * max(0.001, float(fft_step_ms) / 1000.0)))
+    noverlap = max(0, min(nperseg - 1, nperseg - hop_length))
+    if noise_reference_path is not None:
+        noise_profile, noise_rate = _estimate_noise_profile_from_path(noise_reference_path, nperseg)
+        if noise_rate == sample_rate:
+            samples = _apply_noise_reduction(samples, sample_rate, noise_profile, nperseg, hop_length)
+    freqs, times, spec = signal.spectrogram(
+        samples,
+        fs=sample_rate,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        detrend=False,
+        scaling="spectrum",
+        mode="magnitude",
+    )
+    if max_freq_hz > 0:
+        mask = freqs <= float(max_freq_hz)
+        freqs = freqs[mask]
+        spec = spec[mask, :]
+    spec_db = 20.0 * np.log10(np.maximum(spec, 1e-8))
+    if spec_db.shape[1] > max_time_bins:
+        step_t = max(1, spec_db.shape[1] // max_time_bins)
+        spec_db = spec_db[:, ::step_t]
+        times = times[::step_t]
+    if spec_db.shape[0] > max_freq_bins:
+        step_f = max(1, spec_db.shape[0] // max_freq_bins)
+        spec_db = spec_db[::step_f, :]
+        freqs = freqs[::step_f]
+    z = np.clip(spec_db, -110.0, 0.0).astype(np.float32, copy=False)
+    return {
+        "sample_rate": sample_rate,
+        "times": np.round(times.astype(np.float32, copy=False), 4).tolist(),
+        "freqs": np.round(freqs.astype(np.float32, copy=False), 1).tolist(),
+        "z": np.round(z, 2).tolist(),
+        "max_freq_hz": float(max_freq_hz),
+        "fft_step_ms": float(fft_step_ms),
+    }
+
+
+def _pca_scores_from_spec(spec: np.ndarray, matrix_mode: str) -> tuple[np.ndarray, np.ndarray]:
+    x = spec.T.astype(np.float32, copy=False)
+    if x.size == 0:
+        return np.zeros((0, 1), dtype=np.float32), np.zeros(1, dtype=np.float32)
+    if str(matrix_mode or "linear") == "log":
+        x = np.log10(np.maximum(x, 1e-9))
+    else:
+        x = np.maximum(x, 0.0)
+    mean = np.mean(x, axis=0, keepdims=True)
+    x = x - mean
+    std = np.std(x, axis=0, keepdims=True)
+    std[std < 1e-7] = 1.0
+    x = x / std
+    n_comp = min(x.shape[0], x.shape[1])
+    if n_comp <= 0:
+        return np.zeros((0, 1), dtype=np.float32), np.zeros(1, dtype=np.float32)
+    u, s, _vh = np.linalg.svd(x, full_matrices=False)
+    scores = (u[:, :n_comp] * s[:n_comp]).astype(np.float32, copy=False)
+    var = (s * s) / max(1, (x.shape[0] - 1))
+    total_var = float(np.sum(var))
+    if total_var <= 1e-12:
+        explained = np.zeros(n_comp, dtype=np.float32)
+    else:
+        explained = (var[:n_comp] / total_var).astype(np.float32, copy=False)
+    return scores, explained
+
+
+def _read_analysis_pca_view(
+    path: Path,
+    max_freq_hz: float = 12000.0,
+    fft_step_ms: float = 5.333,
+    matrix_mode: str = "linear",
+    max_time_bins: int = 4000,
+    max_components: int = 8,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    noise_reference_path: Path | None = None,
+) -> dict[str, Any]:
+    samples, sample_rate = _read_wav_mono(path)
+    if samples.size == 0:
+        return {
+            "sample_rate": sample_rate,
+            "times": [],
+            "scores": [],
+            "explained": [],
+            "visible_components": 0,
+            "component_count": 0,
+            "matrix_mode": "log" if str(matrix_mode or "linear") == "log" else "linear",
+        }
+    nperseg = max(256, min(4096, int(sample_rate * max(0.008, float(fft_step_ms) / 1000.0 * 8.0))))
+    hop_length = max(1, int(sample_rate * max(0.001, float(fft_step_ms) / 1000.0)))
+    noverlap = max(0, min(nperseg - 1, nperseg - hop_length))
+    if noise_reference_path is not None:
+        noise_profile, noise_rate = _estimate_noise_profile_from_path(noise_reference_path, nperseg)
+        if noise_rate == sample_rate:
+            samples = _apply_noise_reduction(samples, sample_rate, noise_profile, nperseg, hop_length)
+    freqs, times, spec = signal.spectrogram(
+        samples,
+        fs=sample_rate,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        detrend=False,
+        scaling="spectrum",
+        mode="magnitude",
+    )
+    if max_freq_hz > 0:
+        mask = freqs <= float(max_freq_hz)
+        freqs = freqs[mask]
+        spec = spec[mask, :]
+    if start_sec is not None and end_sec is not None and times.size:
+        t0, t1 = _clip_range(times.astype(np.float32, copy=False), float(start_sec), float(end_sec))
+        mask_t = (times >= t0) & (times <= t1)
+        if np.any(mask_t):
+            times = times[mask_t]
+            spec = spec[:, mask_t]
+    if spec.shape[1] > max_time_bins:
+        step_t = max(1, int(np.ceil(float(spec.shape[1]) / float(max_time_bins))))
+        spec = spec[:, ::step_t]
+        times = times[::step_t]
+    scores, explained = _pca_scores_from_spec(spec.astype(np.float32, copy=False), matrix_mode)
+    visible_components = int(max(1, min(int(max_components), scores.shape[1] if scores.ndim == 2 else 0)))
+    scores_view = scores[:, :visible_components] if scores.ndim == 2 and visible_components > 0 else np.zeros((0, 1), dtype=np.float32)
+    cumulative = np.cumsum(explained) if explained.size else np.zeros(1, dtype=np.float32)
+    n_target_95 = int(np.searchsorted(cumulative, 0.95, side="left") + 1) if explained.size else 0
+    return {
+        "sample_rate": sample_rate,
+        "times": np.round(times.astype(np.float32, copy=False), 4).tolist(),
+        "scores": np.round(scores_view.astype(np.float32, copy=False), 5).tolist(),
+        "explained": np.round(explained.astype(np.float32, copy=False), 6).tolist(),
+        "visible_components": visible_components,
+        "component_count": int(scores.shape[1] if scores.ndim == 2 else 0),
+        "matrix_mode": "log" if str(matrix_mode or "linear") == "log" else "linear",
+        "max_freq_hz": float(max_freq_hz),
+        "fft_step_ms": float(fft_step_ms),
+        "target_components_95": n_target_95,
+        "frame_count": int(scores.shape[0] if scores.ndim == 2 else 0),
+        "freq_bins": int(spec.shape[0] if spec.ndim == 2 else 0),
+    }
+
+
+def _extract_wav_noise_filtered_segment_with_reference(
+    path: Path,
+    start_sec: float,
+    end_sec: float,
+    noise_reference_path: Path,
+) -> io.BytesIO:
+    samples, sample_rate = _read_wav_mono(path)
+    if samples.size == 0:
+        raise FileNotFoundError(f"WAV not found or empty: {path}")
+    t_axis = np.arange(samples.size, dtype=np.float32) / float(sample_rate)
+    start, end = _clip_range(t_axis, start_sec, end_sec)
+    start_idx = max(0, int(start * sample_rate))
+    end_idx = min(samples.size, max(start_idx + 1, int(end * sample_rate)))
+    segment = samples[start_idx:end_idx].astype(np.float32, copy=False)
+    n_fft = max(256, min(4096, int(sample_rate * 0.008)))
+    hop_length = max(1, int(sample_rate * 0.001))
+    noise_profile, noise_rate = _estimate_noise_profile_from_path(noise_reference_path, n_fft)
+    if noise_rate != sample_rate:
+        return _wav_bytes_from_samples(segment, sample_rate)
+    filtered = _apply_noise_reduction(segment, sample_rate, noise_profile, n_fft, hop_length)
+    return _wav_bytes_from_samples(filtered, sample_rate)
 
 
 def _materialize_event_clip(source_path: Path, event_id: str, start_sec: float, end_sec: float) -> dict[str, Any]:
@@ -364,8 +853,19 @@ def _event_response(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
 
 def _source_by_storage_path(conn: sqlite3.Connection, storage_path: Path) -> dict[str, Any] | None:
     normalized = str(storage_path)
-    row = conn.execute("SELECT * FROM audio_sources WHERE storage_path = ?", (normalized,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM audio_sources WHERE storage_path = ? ORDER BY created_at DESC, source_id DESC LIMIT 1",
+        (normalized,),
+    ).fetchone()
     return _decode_source_row(row)
+
+
+def _recording_by_file_path(conn: sqlite3.Connection, file_path: Path) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM recordings WHERE file_path = ? ORDER BY started_at DESC, recording_id DESC LIMIT 1",
+        (str(file_path),),
+    ).fetchone()
+    return _decode_recording_row(row)
 
 
 def _save_recorder_session(status: dict[str, Any]) -> None:
@@ -378,6 +878,8 @@ def _save_recorder_session(status: dict[str, Any]) -> None:
         "device": str(status.get("device") or ""),
         "sample_rate": int(status.get("sample_rate") or 0),
         "channels": int(status.get("channels") or 0),
+        "bit_depth": int(status.get("bit_depth") or 16),
+        "amplification": float(status.get("amplification") or 1.0),
         "duration_sec": float(status.get("duration_sec") or 0.0),
         "label": str(status.get("label") or ""),
         "error": str(status.get("error") or ""),
@@ -395,6 +897,126 @@ def _load_recorder_session() -> dict[str, Any]:
     except Exception:
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _parse_utc(ts: str) -> datetime:
+    s = str(ts or "").strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _load_schedules() -> list[dict[str, Any]]:
+    if not SCHEDULE_FILE.exists():
+        return []
+    try:
+        payload = json.loads(SCHEDULE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    return payload if isinstance(payload, list) else []
+
+
+def _save_schedules(items: list[dict[str, Any]]) -> None:
+    SCHEDULE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SCHEDULE_FILE.write_text(json.dumps(items, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _next_after(run_dt: datetime, repeat: str) -> datetime | None:
+    if repeat == "hourly":
+        return run_dt + timedelta(hours=1)
+    if repeat == "daily":
+        return run_dt + timedelta(days=1)
+    return None
+
+
+def _scheduler_loop() -> None:
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            with _SCHEDULE_LOCK:
+                items = _load_schedules()
+                changed = False
+                for item in items:
+                    if not bool(item.get("enabled", False)):
+                        continue
+                    next_run = str(item.get("next_run_utc") or "").strip()
+                    if not next_run:
+                        continue
+                    try:
+                        next_dt = _parse_utc(next_run)
+                    except Exception:
+                        item["enabled"] = False
+                        item["last_error"] = "invalid next_run_utc"
+                        changed = True
+                        continue
+                    end_at_raw = str(item.get("end_at_utc") or "").strip()
+                    if end_at_raw:
+                        try:
+                            end_dt = _parse_utc(end_at_raw)
+                            if now > end_dt:
+                                item["enabled"] = False
+                                item["next_run_utc"] = ""
+                                changed = True
+                                continue
+                        except Exception:
+                            item["enabled"] = False
+                            item["next_run_utc"] = ""
+                            item["last_error"] = "invalid end_at_utc"
+                            changed = True
+                            continue
+                    if now < next_dt:
+                        continue
+                    if RECORDER.status().get("running"):
+                        item["last_error"] = "recorder busy"
+                        item["last_run_utc"] = _now_iso()
+                        next_after = _next_after(next_dt, str(item.get("repeat") or "once"))
+                        if next_after is None:
+                            item["enabled"] = False
+                            item["next_run_utc"] = ""
+                        else:
+                            item["next_run_utc"] = next_after.isoformat(timespec="seconds").replace("+00:00", "Z")
+                        changed = True
+                        continue
+                    try:
+                        started = RECORDER.start(
+                            duration_sec=float(item.get("duration_sec") or 10.0),
+                            label=str(item.get("label") or item.get("name") or "scheduled-recording"),
+                            source=str(item.get("source") or "live"),
+                            device=str(item.get("device") or ""),
+                            sample_rate=int(item.get("sample_rate") or 48000),
+                            channels=int(item.get("channels") or 1),
+                            freq_hz=float(item.get("freq_hz") or 440.0),
+                            bit_depth=int(item.get("bit_depth") or 16),
+                            amplification=float(item.get("amplification") or 1.0),
+                        )
+                        _save_recorder_session(started)
+                        item["last_run_utc"] = _now_iso()
+                        item["last_error"] = ""
+                        next_after = _next_after(next_dt, str(item.get("repeat") or "once"))
+                        if next_after is None:
+                            item["enabled"] = False
+                            item["next_run_utc"] = ""
+                        else:
+                            item["next_run_utc"] = next_after.isoformat(timespec="seconds").replace("+00:00", "Z")
+                        changed = True
+                    except Exception as exc:
+                        item["last_error"] = str(exc)
+                        item["last_run_utc"] = _now_iso()
+                        next_after = _next_after(next_dt, str(item.get("repeat") or "once"))
+                        if next_after is None:
+                            item["enabled"] = False
+                            item["next_run_utc"] = ""
+                        else:
+                            item["next_run_utc"] = next_after.isoformat(timespec="seconds").replace("+00:00", "Z")
+                        changed = True
+                if changed:
+                    _save_schedules(items)
+        except Exception:
+            pass
+        time.sleep(1.0)
 
 
 def _read_index_html() -> str:
@@ -513,6 +1135,9 @@ def _insert_recording_rows(
     existing_source = _source_by_storage_path(conn, file_path)
     if existing_source is not None:
         return _decode_recording_row(conn.execute("SELECT * FROM recordings WHERE source_id = ?", (existing_source["source_id"],)).fetchone())
+    existing_recording = _recording_by_file_path(conn, file_path)
+    if existing_recording is not None:
+        return existing_recording
     source_id = _new_id("src")
     recording_id = _new_id("rec")
     conn.execute(
@@ -567,9 +1192,14 @@ def _sync_recordings_from_filesystem() -> int:
     session_file = _resolve_storage_path(str(session.get("file_path") or "")) if session else Path("")
     with _connect() as conn:
         for path in sorted(RECORDINGS_DIR.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if path.name.startswith("._"):
+                continue
             if _source_by_storage_path(conn, path) is not None:
                 continue
-            duration_sec, sample_rate, channels = _read_wav_info(path)
+            try:
+                duration_sec, sample_rate, channels = _read_wav_info(path)
+            except wave.Error:
+                continue
             sha256 = _sha256_file(path)
             file_size_bytes = path.stat().st_size
             if session and session_file == path:
@@ -608,13 +1238,31 @@ def _sync_recordings_from_filesystem() -> int:
 
 @app.on_event("startup")
 def on_startup() -> None:
+    global _SCHEDULE_THREAD_STARTED
+    _ensure_contract_versions_file()
     _init_db()
+    _dedupe_and_harden_catalog()
     _sync_recordings_from_filesystem()
+    _dedupe_and_harden_catalog()
+    if not _SCHEDULE_THREAD_STARTED:
+        thread = threading.Thread(target=_scheduler_loop, daemon=True)
+        thread.start()
+        _SCHEDULE_THREAD_STARTED = True
 
 
 @app.get("/api/v1/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "service": "v4-research-tool", "time": _now_iso()}
+    return {
+        "ok": True,
+        "service": "v4-research-tool",
+        "time": _now_iso(),
+        "contract_versions": _load_contract_versions(),
+    }
+
+
+@app.get("/api/v1/contracts/version")
+def get_contract_versions() -> dict[str, Any]:
+    return {"contract_versions": _load_contract_versions()}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -664,25 +1312,25 @@ def recording_devices() -> dict[str, Any]:
 def start_recording(payload: RecordStartInput) -> dict[str, Any]:
     source = str(payload.source or "synthetic").strip().lower()
     device = str(payload.device or "").strip()
+    resolved_device: str | int = device
     if source not in {"synthetic", "live"}:
         raise HTTPException(status_code=422, detail={"error": "validation_error", "message": f"invalid source: {payload.source}"})
     if source == "live":
-        devices = RECORDER.list_input_devices()
-        if not devices:
-            raise HTTPException(status_code=409, detail={"error": "conflict", "message": "no input devices available"})
-        if not device:
-            device = str(devices[0].get("name") or "")
-        elif not any(device.lower() in str(item.get("name") or "").lower() for item in devices):
-            raise HTTPException(status_code=409, detail={"error": "conflict", "message": f"input device not found: {device}"})
+        try:
+            resolved_device = RECORDER.resolve_input_device(device)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail={"error": "conflict", "message": str(exc)}) from exc
     try:
         recording = RECORDER.start(
             duration_sec=payload.duration_sec,
             label=payload.label,
             source=source,
-            device=device,
+            device=resolved_device,
             sample_rate=payload.sample_rate,
             channels=payload.channels,
             freq_hz=payload.freq_hz,
+            bit_depth=payload.bit_depth,
+            amplification=payload.amplification,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail={"error": "conflict", "message": str(exc)}) from exc
@@ -765,6 +1413,94 @@ def delete_recording(recording_id: str) -> dict[str, Any]:
     return {"ok": True, "deleted": recording_id}
 
 
+@app.get("/api/v1/schedules")
+def list_schedules() -> dict[str, Any]:
+    with _SCHEDULE_LOCK:
+        items = _load_schedules()
+    return {"items": items, "count": len(items)}
+
+
+@app.post("/api/v1/schedules")
+def create_schedule(payload: ScheduleCreateInput) -> dict[str, Any]:
+    repeat = str(payload.repeat or "once").strip().lower()
+    if repeat not in {"once", "hourly", "daily"}:
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": f"invalid repeat: {payload.repeat}"})
+    try:
+        start_dt = _parse_utc(payload.start_at_utc) if payload.start_at_utc else datetime.now(timezone.utc)
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "invalid start_at_utc"})
+    end_dt = None
+    if str(payload.end_at_utc or "").strip():
+        try:
+            end_dt = _parse_utc(payload.end_at_utc)
+        except Exception:
+            raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "invalid end_at_utc"})
+        if end_dt <= start_dt:
+            raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "end_at_utc must be later than start_at_utc"})
+    item = {
+        "id": f"sch-{uuid.uuid4().hex[:10]}",
+        "name": payload.name,
+        "label": payload.label or payload.name,
+        "start_at_utc": start_dt.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "end_at_utc": end_dt.isoformat(timespec="seconds").replace("+00:00", "Z") if end_dt else "",
+        "next_run_utc": start_dt.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "repeat": repeat,
+        "duration_sec": float(payload.duration_sec),
+        "source": str(payload.source or "live"),
+        "device": str(payload.device or ""),
+        "sample_rate": int(payload.sample_rate or 48000),
+        "channels": int(payload.channels or 1),
+        "freq_hz": float(payload.freq_hz or 440.0),
+        "enabled": bool(payload.enabled),
+        "created_at_utc": _now_iso(),
+        "last_run_utc": "",
+        "last_error": "",
+    }
+    with _SCHEDULE_LOCK:
+        items = _load_schedules()
+        items.append(item)
+        _save_schedules(items)
+    return {"item": item}
+
+
+@app.post("/api/v1/schedules/{schedule_id}/enable")
+def enable_schedule(schedule_id: str) -> dict[str, Any]:
+    with _SCHEDULE_LOCK:
+        items = _load_schedules()
+        updated = 0
+        for item in items:
+            if str(item.get("id")) == schedule_id:
+                item["enabled"] = True
+                if not str(item.get("next_run_utc") or "").strip():
+                    item["next_run_utc"] = str(item.get("start_at_utc") or "")
+                updated += 1
+        _save_schedules(items)
+    return {"updated": updated}
+
+
+@app.post("/api/v1/schedules/{schedule_id}/disable")
+def disable_schedule(schedule_id: str) -> dict[str, Any]:
+    with _SCHEDULE_LOCK:
+        items = _load_schedules()
+        updated = 0
+        for item in items:
+            if str(item.get("id")) == schedule_id:
+                item["enabled"] = False
+                updated += 1
+        _save_schedules(items)
+    return {"updated": updated}
+
+
+@app.delete("/api/v1/schedules/{schedule_id}")
+def delete_schedule(schedule_id: str) -> dict[str, Any]:
+    with _SCHEDULE_LOCK:
+        items = _load_schedules()
+        kept = [item for item in items if str(item.get("id")) != schedule_id]
+        deleted = len(items) - len(kept)
+        _save_schedules(kept)
+    return {"deleted": deleted}
+
+
 @app.get("/api/v1/recordings/{recording_id}/audio")
 def get_recording_audio(recording_id: str):
     with _connect() as conn:
@@ -774,7 +1510,7 @@ def get_recording_audio(recording_id: str):
     path = _resolve_storage_path(str(recording["file_path"]))
     if not path.exists():
         raise HTTPException(status_code=404, detail={"error": "not_found", "message": "recording file missing from storage"})
-    return FileResponse(path=str(path), filename=path.name, media_type="audio/wav")
+    return FileResponse(path=str(path), media_type="audio/wav", headers={"Content-Disposition": f'inline; filename="{path.name}"'})
 
 
 @app.get("/api/v1/recordings/{recording_id}/waveform")
@@ -947,20 +1683,135 @@ def get_source_audio(source_id: str):
     path = _resolve_storage_path(str(source["storage_path"]))
     if not path.exists():
         raise HTTPException(status_code=404, detail={"error": "not_found", "message": "audio file missing from storage"})
-    return FileResponse(path=str(path), filename=path.name, media_type="audio/wav")
+    return FileResponse(path=str(path), media_type="audio/wav", headers={"Content-Disposition": f'inline; filename="{path.name}"'})
 
 
-@app.get("/api/v1/sources/{source_id}/audio_segment")
-def get_source_audio_segment(source_id: str, start_sec: float = Query(...), end_sec: float = Query(...)):
-    if end_sec <= start_sec:
-        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "end_sec must be greater than start_sec"})
+@app.get("/api/v1/sources/{source_id}/waveform")
+def get_source_waveform(source_id: str, max_points: int = Query(1200, ge=100, le=4000)) -> dict[str, Any]:
     with _connect() as conn:
         source = _load_source_or_404(conn, source_id)
     path = _resolve_storage_path(str(source["storage_path"]))
     if not path.exists():
         raise HTTPException(status_code=404, detail={"error": "not_found", "message": "audio file missing from storage"})
+    payload = _read_waveform_points(path, max_points=max_points)
+    payload["source_id"] = source_id
+    payload["storage_path"] = str(path)
+    return payload
+
+
+@app.get("/api/v1/sources/{source_id}/spectrogram")
+def get_source_spectrogram(
+    source_id: str,
+    max_freq_hz: float = Query(12000.0, ge=500.0, le=24000.0),
+    fft_step_ms: float = Query(5.333, ge=1.0, le=50.0),
+    noise_filter: str = Query("off"),
+    noise_source_id: str = Query("__self__"),
+    freq_axis_mode: str = Query("linear"),
+) -> dict[str, Any]:
+    with _connect() as conn:
+        source = _load_source_or_404(conn, source_id)
+        noise_reference_path = None
+        if str(noise_filter or "off") == "on":
+            if str(noise_source_id or "__self__") == "__self__":
+                noise_reference_path = _resolve_storage_path(str(source["storage_path"]))
+            else:
+                noise_source = _load_source_or_404(conn, str(noise_source_id))
+                noise_reference_path = _resolve_storage_path(str(noise_source["storage_path"]))
+    path = _resolve_storage_path(str(source["storage_path"]))
+    if not path.exists():
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "audio file missing from storage"})
+    payload = _read_spectrogram_data(
+        path,
+        max_freq_hz=max_freq_hz,
+        fft_step_ms=fft_step_ms,
+        noise_reference_path=noise_reference_path,
+    )
+    payload["source_id"] = source_id
+    payload["storage_path"] = str(path)
+    payload["freq_axis_mode"] = "log" if str(freq_axis_mode or "linear") == "log" else "linear"
+    payload["noise_filter"] = "on" if str(noise_filter or "off") == "on" else "off"
+    payload["noise_source_id"] = str(noise_source_id or "__self__")
+    return payload
+
+
+@app.get("/api/v1/analysis/pca_view")
+def get_analysis_pca_view(
+    source_id: str = Query(...),
+    max_freq_hz: float = Query(12000.0, ge=500.0, le=24000.0),
+    fft_step_ms: float = Query(5.333, ge=1.0, le=50.0),
+    matrix_mode: str = Query("linear"),
+    noise_filter: str = Query("off"),
+    noise_source_id: str = Query("__self__"),
+    start_sec: float | None = Query(None),
+    end_sec: float | None = Query(None),
+    max_time_bins: int = Query(4000, ge=200, le=12000),
+    max_components: int = Query(8, ge=3, le=16),
+) -> dict[str, Any]:
+    if str(matrix_mode or "linear") not in {"linear", "log"}:
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": f"invalid matrix_mode: {matrix_mode}"})
+    if (start_sec is None) ^ (end_sec is None):
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "start_sec and end_sec must be provided together"})
+    if start_sec is not None and end_sec is not None and float(end_sec) <= float(start_sec):
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "end_sec must be greater than start_sec"})
+    with _connect() as conn:
+        source = _load_source_or_404(conn, source_id)
+        noise_reference_path = None
+        if str(noise_filter or "off") == "on":
+            if str(noise_source_id or "__self__") == "__self__":
+                noise_reference_path = _resolve_storage_path(str(source["storage_path"]))
+            else:
+                noise_source = _load_source_or_404(conn, str(noise_source_id))
+                noise_reference_path = _resolve_storage_path(str(noise_source["storage_path"]))
+    path = _resolve_storage_path(str(source["storage_path"]))
+    if not path.exists():
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "audio file missing from storage"})
+    payload = _read_analysis_pca_view(
+        path,
+        max_freq_hz=max_freq_hz,
+        fft_step_ms=fft_step_ms,
+        matrix_mode=matrix_mode,
+        max_time_bins=max_time_bins,
+        max_components=max_components,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        noise_reference_path=noise_reference_path,
+    )
+    payload["source_id"] = source_id
+    payload["storage_path"] = str(path)
+    payload["noise_filter"] = "on" if str(noise_filter or "off") == "on" else "off"
+    payload["noise_source_id"] = str(noise_source_id or "__self__")
+    payload["source_filename"] = str(source.get("filename") or path.name)
+    payload["source_kind"] = str(source.get("source_kind") or "")
+    return payload
+
+
+@app.get("/api/v1/sources/{source_id}/audio_segment")
+def get_source_audio_segment(
+    source_id: str,
+    start_sec: float = Query(...),
+    end_sec: float = Query(...),
+    mode: str = Query("raw"),
+    noise_source_id: str = Query("__self__"),
+):
+    if end_sec <= start_sec:
+        raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "end_sec must be greater than start_sec"})
+    with _connect() as conn:
+        source = _load_source_or_404(conn, source_id)
+        noise_reference_path = None
+        if str(mode or "raw") == "noise_filtered":
+            if str(noise_source_id or "__self__") == "__self__":
+                noise_reference_path = _resolve_storage_path(str(source["storage_path"]))
+            else:
+                noise_source = _load_source_or_404(conn, str(noise_source_id))
+                noise_reference_path = _resolve_storage_path(str(noise_source["storage_path"]))
+    path = _resolve_storage_path(str(source["storage_path"]))
+    if not path.exists():
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "audio file missing from storage"})
     try:
-        segment = _clip_wav_segment(path, start_sec, end_sec)
+        if str(mode or "raw") == "noise_filtered" and noise_reference_path is not None and noise_reference_path.exists():
+            segment = _extract_wav_noise_filtered_segment_with_reference(path, start_sec, end_sec, noise_reference_path)
+        else:
+            segment = _clip_wav_segment(path, start_sec, end_sec)
     except wave.Error as exc:
         raise HTTPException(status_code=422, detail={"error": "validation_error", "message": f"invalid WAV file: {exc}"}) from exc
     filename = f"{source_id}_{start_sec:.2f}_{end_sec:.2f}.wav"
@@ -1231,12 +2082,18 @@ def list_analysis_runs(
 def create_analysis_run(payload: AnalysisRunCreateInput) -> dict[str, Any]:
     if not payload.method.strip():
         raise HTTPException(status_code=422, detail={"error": "validation_error", "message": "method is required"})
+    contract_versions = _validate_analysis_contract_versions(payload)
     analysis_id = _new_id("ana")
     created_at = _now_iso()
     ANALYSIS_DIR.mkdir(parents=True, exist_ok=True)
     output_dir = ANALYSIS_DIR / analysis_id
     output_dir.mkdir(parents=True, exist_ok=True)
-    summary = {"analysis_id": analysis_id, "method": payload.method, "created_at": created_at}
+    summary = {
+        "analysis_id": analysis_id,
+        "method": payload.method,
+        "created_at": created_at,
+        "contract_versions": contract_versions,
+    }
     (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
     with _connect() as conn:
         conn.execute(

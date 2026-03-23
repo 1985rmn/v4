@@ -35,9 +35,20 @@ Response:
 {
   "ok": true,
   "service": "v4-research-tool",
-  "time": "2026-03-11T10:30:00Z"
+  "time": "2026-03-11T10:30:00Z",
+  "contract_versions": {
+    "feature_schema_version": "v1",
+    "extractor_hash": "pending",
+    "taxonomy_version": "v1",
+    "model_version": "v0"
+  }
 }
 ```
+
+### `GET /api/v1/contracts/version`
+
+Purpose:
+- fetch active backend contract versions
 
 ## Recordings
 
@@ -282,13 +293,19 @@ Request:
     "max_freq_hz": 12000,
     "fft_step_ms": 5.333
   },
-  "notes": "Inspecting friction event cluster."
+  "notes": "Inspecting friction event cluster.",
+  "feature_schema_version": "v1",
+  "extractor_hash": "pending",
+  "taxonomy_version": "v1",
+  "model_version": "v0"
 }
 ```
 
 Behavior:
 - persists `AnalysisRun`
 - optionally executes immediately
+- validates contract version fields against active backend versions
+- returns `409 incompatible_contract` on mismatch
 
 ### `GET /api/v1/analysis/runs/{analysis_id}`
 

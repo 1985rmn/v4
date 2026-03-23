@@ -35,6 +35,38 @@ without introducing a separate edge variant at this stage.
 - a replacement for careful method work with rigid automation
 - a promise to finalize model-training architecture yet
 
+## Audio Hardware Requirements
+
+### Supported Audio Input Devices
+
+`v4` supports any audio input device compatible with PortAudio via `sounddevice`.
+
+#### Sensibel Aurora Development Kit
+
+The primary supported device for this instance:
+
+- **Device**: Sensibel Aurora dev board with dual microphone array
+- **Sample Rate**: 48 kHz
+- **Bit Depth**: 32-bit floating point
+- **Channels**: 2 (stereo dual-microphone input)
+- **Audio Format**: WAV files with 32-bit float samples
+
+#### Recording Capabilities
+
+- **Default Sample Rate**: 48 kHz (configurable via API)
+- **Supported Bit Depths**: 
+  - 16-bit signed integer (legacy)
+  - 32-bit floating point (recommended for Aurora)
+- **Multi-channel Support**: Configurable 1-N channels (dual microphones recommended)
+- **Scheduled Recording**: Optional periodic background recording with defined duration
+
+#### Audio Data Pipeline
+
+- Live capture via `sounddevice` (PortAudio)
+- Direct WAV file encoding with proper headers
+- Metadata preservation: sample rate, channels, bit depth, timestamps
+- Support for mono downmixing in analysis workflows
+
 ## Environment invariants
 
 These rules apply to the whole `v4` application.

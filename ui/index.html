@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Oxovi SoundExplorer v4</title>
     <link rel="stylesheet" href="/ui-assets/styles.css" />
+    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -27,11 +28,70 @@
       <main class="content">
         <header class="page-head">
           <div class="hero-card">
-            <div class="eyebrow" id="page-eyebrow">Local-first</div>
-            <h2 id="page-title">v4</h2>
+            <div class="hero-topline">
+              <div>
+                <div class="eyebrow" id="page-eyebrow">Local-first</div>
+                <h2 id="page-title">v4</h2>
+              </div>
+              <div id="flash" class="flash">Idle</div>
+            </div>
             <p id="page-lead" class="hero-copy">A local-first workspace for importing, listening, annotating, and iterating on sound material.</p>
+            <div id="page-actions" class="page-actions"></div>
+            <div id="sound-explorer-hero-panel" class="hero-embedded hidden">
+              <div class="source-toolbar">
+                <div>
+                  <label>Source</label>
+                  <select id="source-select"></select>
+                </div>
+                <div>
+                  <label>Max freq Hz</label>
+                  <input id="source-max-freq" type="number" step="100" value="20000" />
+                </div>
+                <div>
+                  <label>FFT step ms</label>
+                  <input id="source-fft-step" type="number" step="0.1" value="1" />
+                </div>
+                <div>
+                  <label>Noise filter</label>
+                  <select id="source-noise-filter">
+                    <option value="off" selected>Off</option>
+                    <option value="on">On</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Frequency axis</label>
+                  <select id="source-freq-axis">
+                    <option value="linear" selected>Linear</option>
+                    <option value="log">Log</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Noise reference</label>
+                  <select id="source-noise-reference"></select>
+                </div>
+                <div>
+                  <label>Segment mode</label>
+                  <select id="source-audio-mode">
+                    <option value="raw" selected>Raw</option>
+                    <option value="noise_filtered">Noise-filtered</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Start sec</label>
+                  <input id="event-start" type="number" step="0.01" value="0.10" />
+                </div>
+                <div>
+                  <label>End sec</label>
+                  <input id="event-end" type="number" step="0.01" value="0.45" />
+                </div>
+              </div>
+              <div class="source-summary-row">
+                <div id="source-meta" class="meta-inline"></div>
+                <div id="source-visual-status" class="list-sub"></div>
+              </div>
+              <audio id="source-audio" controls></audio>
+            </div>
           </div>
-          <div id="flash" class="flash"></div>
         </header>
         <section id="route-recorder" class="route-panel hidden">
           <div class="grid two-col">
@@ -66,6 +126,16 @@
                   <input id="record-freq-hz" type="number" step="1" value="440" />
                 </div>
               </div>
+              <div class="time-grid">
+                <div>
+                  <label>Bit depth</label>
+                  <input id="record-bit-depth" type="number" step="1" value="16" />
+                </div>
+                <div>
+                  <label>Amplification</label>
+                  <input id="record-amplification" type="number" step="0.1" min="0.1" value="1.0" />
+                </div>
+              </div>
               <div class="button-row dual-actions">
                 <button id="record-start">Start recording</button>
                 <button id="record-stop" class="button-secondary">Stop recording</button>
@@ -94,64 +164,88 @@
           </div>
           <div class="grid two-col">
             <div class="panel">
-              <h3>Available Sources</h3>
+              <div class="panel-head">
+                <h3>Available Sources</h3>
+                <button id="refresh-sources" class="mini-button" type="button">Refresh sources</button>
+              </div>
               <div id="recorder-sources" class="list-block"></div>
+            </div>
+            <div class="panel">
+              <h3>Scheduled Recordings</h3>
+              <div class="grid two-col">
+                <div>
+                  <label>Name</label>
+                  <input id="schedule-name" type="text" value="scheduled-recording" />
+                </div>
+                <div>
+                  <label>Label</label>
+                  <input id="schedule-label" type="text" value="scheduled-recording" />
+                </div>
+              </div>
+              <div class="grid two-col">
+                <div>
+                  <label>Start (local)</label>
+                  <input id="schedule-start-local" type="datetime-local" />
+                </div>
+                <div>
+                  <label>End (local, optional)</label>
+                  <input id="schedule-end-local" type="datetime-local" />
+                </div>
+              </div>
+              <div class="grid two-col">
+                <div>
+                  <label>Repeat</label>
+                  <select id="schedule-repeat">
+                    <option value="once" selected>once</option>
+                    <option value="hourly">hourly</option>
+                    <option value="daily">daily</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Duration sec</label>
+                  <input id="schedule-duration" type="number" step="1" value="10" />
+                </div>
+              </div>
+              <div class="button-row dual-actions">
+                <button id="schedule-create">Create schedule</button>
+                <button id="schedule-refresh" class="button-secondary">Refresh schedules</button>
+              </div>
+              <div id="schedule-list" class="list-block"></div>
             </div>
           </div>
         </section>
         <section id="route-sound-explorer" class="route-panel hidden">
-          <div class="grid two-col">
-            <div class="panel">
-              <h3>Import Audio</h3>
-              <label>Absolute WAV path</label>
-              <input id="import-path" type="text" placeholder="/absolute/path/to/file.wav" />
-              <label>Origin type</label>
-              <input id="import-origin-type" type="text" value="external_example" />
-              <label>Origin label</label>
-              <input id="import-origin-label" type="text" value="manual import" />
-              <label>Notes</label>
-              <textarea id="import-notes" rows="3"></textarea>
-              <div class="button-row">
-                <button id="import-submit">Import audio</button>
-              </div>
+          <div class="source-views-grid">
+            <div>
+              <label>2D Spectrogram</label>
+              <div id="source-spectrogram" class="plot-surface"></div>
             </div>
-            <div class="panel">
-              <h3>Create Class</h3>
-              <label>Class id</label>
-              <input id="class-id" type="text" placeholder="chair_drag" />
-              <label>Name</label>
-              <input id="class-name" type="text" placeholder="Chair Drag" />
-              <label>Description</label>
-              <textarea id="class-description" rows="3"></textarea>
-              <div class="button-row">
-                <button id="class-submit">Create class</button>
+            <div>
+              <div class="plot-head">
+                <label>3D Surface</label>
+                <div class="plot-actions">
+                  <button id="save-3d-default" class="mini-button" type="button">Set default view</button>
+                  <button id="reset-3d-default" class="mini-button" type="button">Reset view</button>
+                  <button id="popout-3d" class="mini-button" type="button">Pop out 3D</button>
+                </div>
               </div>
+              <div id="source-surface-3d" class="plot-surface"></div>
             </div>
           </div>
-          <div class="grid two-col">
-            <div class="panel">
-              <h3>Source Explorer</h3>
-              <label>Source</label>
-              <select id="source-select"></select>
-              <div id="source-meta" class="meta-block"></div>
-              <audio id="source-audio" controls></audio>
-              <div class="time-grid">
-                <div>
-                  <label>Start sec</label>
-                  <input id="event-start" type="number" step="0.01" value="0.10" />
-                </div>
-                <div>
-                  <label>End sec</label>
-                  <input id="event-end" type="number" step="0.01" value="0.45" />
-                </div>
+          <div>
+            <label>Waveform Overview</label>
+            <div id="source-waveform" class="plot-surface compact full-width-plot"></div>
+          </div>
+          <div id="explorer-secondary-layout" class="grid explorer-layout">
+            <div id="explorer-library-panel" class="panel hidden">
+              <div class="panel-head">
+                <h3>Source Library</h3>
+                <button id="refresh-sources-explorer" class="mini-button" type="button">Refresh</button>
               </div>
-              <div class="button-row">
-                <button id="preview-segment">Preview segment</button>
-              </div>
-              <audio id="segment-audio" controls></audio>
+              <div id="explorer-sources" class="list-block"></div>
             </div>
-            <div class="panel">
-              <h3>Save Event</h3>
+            <div id="explorer-editor-panel" class="panel hidden">
+              <h3>Event Editor</h3>
               <label>Class</label>
               <select id="event-class"></select>
               <label>Description</label>
@@ -169,34 +263,145 @@
               <div class="button-row">
                 <button id="event-submit">Save event</button>
               </div>
+              <div class="subpanel">
+                <div class="panel-head">
+                  <h3>Import Audio</h3>
+                  <button id="import-submit" class="mini-button" type="button">Import</button>
+                </div>
+                <label>Absolute WAV path</label>
+                <input id="import-path" type="text" placeholder="/absolute/path/to/file.wav" />
+                <label>Origin type</label>
+                <input id="import-origin-type" type="text" value="external_example" />
+                <label>Origin label</label>
+                <input id="import-origin-label" type="text" value="manual import" />
+                <label>Notes</label>
+                <textarea id="import-notes" rows="3"></textarea>
+              </div>
+              <div class="subpanel">
+                <div class="panel-head">
+                  <h3>Class Catalog</h3>
+                  <button id="class-submit" class="mini-button" type="button">Create</button>
+                </div>
+                <label>Class id</label>
+                <input id="class-id" type="text" placeholder="chair_drag" />
+                <label>Name</label>
+                <input id="class-name" type="text" placeholder="Chair Drag" />
+                <label>Description</label>
+                <textarea id="class-description" rows="3"></textarea>
+              </div>
             </div>
           </div>
           <div class="panel">
-            <h3>Saved Events</h3>
+            <div class="panel-head">
+              <h3>Saved Events</h3>
+              <div id="events-scope" class="list-sub">All sources</div>
+            </div>
             <div id="events-list" class="list-block"></div>
           </div>
         </section>
         <section id="route-analyse" class="route-panel hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <h3>PCA Review</h3>
+              <div class="plot-actions">
+                <button id="analysis-refresh-view" class="mini-button" type="button">Refresh view</button>
+                <button id="analysis-submit" class="mini-button" type="button">Save run</button>
+              </div>
+            </div>
+            <div class="source-toolbar analysis-toolbar">
+              <div>
+                <label>Source</label>
+                <select id="analysis-source"></select>
+              </div>
+              <div>
+                <label>Max freq Hz</label>
+                <input id="analysis-max-freq" type="number" step="100" value="12000" />
+              </div>
+              <div>
+                <label>FFT step ms</label>
+                <input id="analysis-fft-step" type="number" step="0.1" value="5.333" />
+              </div>
+              <div>
+                <label>Matrix mode</label>
+                <select id="analysis-matrix-mode">
+                  <option value="linear" selected>Linear</option>
+                  <option value="log">Log</option>
+                </select>
+              </div>
+              <div>
+                <label>Noise filter</label>
+                <select id="analysis-noise-filter">
+                  <option value="off" selected>Off</option>
+                  <option value="on">On</option>
+                </select>
+              </div>
+              <div>
+                <label>Noise reference</label>
+                <select id="analysis-noise-reference"></select>
+              </div>
+              <div>
+                <label>Method</label>
+                <input id="analysis-method" type="text" value="pca_review_v4" />
+              </div>
+              <div>
+                <label>Optional event id</label>
+                <input id="analysis-event-id" type="text" placeholder="evt_..." />
+              </div>
+            </div>
+            <div class="source-summary-row">
+              <div id="analysis-meta" class="meta-inline"></div>
+              <div id="analysis-summary" class="list-sub"></div>
+            </div>
+            <audio id="analysis-audio" controls></audio>
+            <div>
+              <label>Waveform Overview</label>
+              <div id="analysis-waveform" class="plot-surface compact full-width-plot"></div>
+            </div>
+          </div>
+          <div class="source-views-grid">
+            <div>
+              <div class="plot-head">
+                <label>PCA Scatter</label>
+                <div class="plot-actions">
+                  <button id="analysis-popout-2d" class="mini-button" type="button">Pop out 2D</button>
+                </div>
+              </div>
+              <div id="analysis-pca-scatter" class="plot-surface"></div>
+            </div>
+            <div>
+              <div class="plot-head">
+                <label>PCA 3D</label>
+                <div class="plot-actions">
+                  <button id="analysis-popout-3d" class="mini-button" type="button">Pop out 3D</button>
+                </div>
+              </div>
+              <div id="analysis-pca-scatter-3d" class="plot-surface"></div>
+            </div>
+          </div>
+          <div class="source-views-grid">
+            <div>
+              <label>PC Leverage Over Time</label>
+              <div id="analysis-pca-leverage" class="plot-surface compact"></div>
+            </div>
+            <div>
+              <label>All PC Trajectories</label>
+              <div id="analysis-pca-heatmap" class="plot-surface compact"></div>
+            </div>
+          </div>
           <div class="grid two-col">
             <div class="panel">
-              <h3>Create Analysis Run</h3>
-              <label>Method</label>
-              <input id="analysis-method" type="text" value="pca_review" />
-              <label>Source</label>
-              <select id="analysis-source"></select>
-              <label>Optional event id</label>
-              <input id="analysis-event-id" type="text" placeholder="evt_..." />
-              <label>Parameters (JSON)</label>
-              <textarea id="analysis-parameters" rows="6">{"max_freq_hz": 12000, "fft_step_ms": 5.333}</textarea>
-              <label>Notes</label>
-              <textarea id="analysis-notes" rows="3"></textarea>
-              <div class="button-row">
-                <button id="analysis-submit">Run analysis</button>
-              </div>
+              <h3>Variance Report</h3>
+              <pre id="analysis-variance-report" class="code-block">(no PCA variance report yet)</pre>
             </div>
             <div class="panel">
               <h3>Analysis Runs</h3>
               <div id="analysis-list" class="list-block"></div>
+            </div>
+          </div>
+          <div class="grid two-col">
+            <div class="panel">
+              <h3>Run Summary</h3>
+              <pre id="analysis-run-summary" class="code-block">(no analysis view loaded)</pre>
             </div>
           </div>
         </section>
